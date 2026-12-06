@@ -32,7 +32,10 @@
 #
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2.2"
+# Версия = номер тега double-awg-v<N> (ставится автоматически при слиянии в main). Определяется по git, если скрипт
+# запущен из клона репозитория: на теге — "N", после тега — "N-<коммитов>-g<хэш>"; вне git — "dev".
+SCRIPT_VERSION=$(git -C "$(dirname "${BASH_SOURCE[0]}")" describe --tags --match 'double-awg-v*' 2>/dev/null || true)
+SCRIPT_VERSION=${SCRIPT_VERSION#double-awg-v}; SCRIPT_VERSION=${SCRIPT_VERSION:-dev}
 AWG_DIR=/etc/amnezia/amneziawg      # каталог конфигов awg-quick на серверах
 RT_BASE=7100                        # таблица маршрутизации входного интерфейса N = RT_BASE + N
 
