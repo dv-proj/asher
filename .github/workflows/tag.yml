@@ -1,9 +1,10 @@
 name: tag
 
-# После слияния PR из ветки double-awg в main ставит тег double-awg-v<X>.<Y>,
-# где <X>.<Y> — SCRIPT_VERSION из double-awg/deploy-doubleawg.sh.
-# Если тег с такой версией уже есть, новый не создаётся (предупреждение): версию нужно поднимать
-# до слияния — job double-awg из check.yml не пропустит PR с изменённым скриптом и прежней версией.
+# После слияния PR из ветки double-awg в main ставит на merge-коммит тег double-awg-v<N>,
+# где N — сквозной номер: наибольшее число среди существующих тегов double-awg-v* (для старых
+# X.Y берётся целая часть X) плюс 1. По тегу можно получить ровно ту версию, на которой скрипт
+# работал: git checkout double-awg-v<N>. Версию скрипт определяет сам (git describe), править
+# её в коде не нужно.
 on:
   pull_request:
     types: [closed]
@@ -11,6 +12,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: double-awg-tag
+  cancel-in-progress: false
 
 jobs:
   tag:
@@ -26,15 +31,15 @@ jobs:
           fetch-depth: 0
       - name: Создать тег
         run: |
-          ver=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' double-awg/deploy-doubleawg.sh)
-          if [ -z "$ver" ]; then echo "::error::не удалось прочитать SCRIPT_VERSION (ожидается вид X.Y)"; exit 1; fi
-          tag="double-awg-v$ver"
-          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            echo "::warning::тег $tag уже существует — новый не создан (поднимите SCRIPT_VERSION)"
-            exit 0
-          fi
+          max=0
+          while read -r t; do
+            n=${t#double-awg-v}; n=${n%%.*}
+            [[ $n =~ ^[0-9]+$ ]] && (( n > max )) && max=$n
+          done < <(git tag -l 'double-awg-v*')
+          tag="double-awg-v$(( max + 1 ))"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then echo "::error::тег $tag уже существует"; exit 1; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "double-awg $ver" HEAD
+          git tag -a "$tag" -m "double-awg ${tag#double-awg-v}" HEAD
           git push origin "$tag"
           echo "создан тег $tag на $(git rev-parse --short HEAD)"
