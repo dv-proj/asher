@@ -1,0 +1,40 @@
+name: tag
+
+# После слияния PR из ветки double-awg в main ставит тег double-awg-v<X>.<Y>,
+# где <X>.<Y> — SCRIPT_VERSION из double-awg/deploy-doubleawg.sh.
+# Если тег с такой версией уже есть, новый не создаётся (предупреждение): версию нужно поднимать
+# до слияния — job double-awg из check.yml не пропустит PR с изменённым скриптом и прежней версией.
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.ref == 'double-awg' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - name: Создать тег
+        run: |
+          ver=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' double-awg/deploy-doubleawg.sh)
+          if [ -z "$ver" ]; then echo "::error::не удалось прочитать SCRIPT_VERSION (ожидается вид X.Y)"; exit 1; fi
+          tag="double-awg-v$ver"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::warning::тег $tag уже существует — новый не создан (поднимите SCRIPT_VERSION)"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "double-awg $ver" HEAD
+          git push origin "$tag"
+          echo "создан тег $tag на $(git rev-parse --short HEAD)"
