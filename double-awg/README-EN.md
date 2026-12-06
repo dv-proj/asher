@@ -66,8 +66,8 @@ ENTRY_SSH=root@203.0.113.10 EXIT_SSH=root@198.51.100.20 \
 | SSH | `user@host` and port for VPS1 (entry) and VPS2 (exit) | — / `22` |
 | Nodes | confirm the detected interfaces and public IPv4/IPv6 addresses | auto-detected |
 | Names | Channel exit (VPS2), Channel entry (VPS1), prefix for entry interfaces | `outway`, `inway`, `gate` |
-| Channel | AmneziaWG version, `outway` UDP port, client DNS, I1 (QUIC mimicry) | `2`, random, `1.1.1.1, 1.0.0.1`, yes |
-| Entry N | AWG version, subnet, mode, UDP port, split, first client name; for `connect`, the client's `host:port` | Channel version, `10.8.N.0/24`, `listen`, random, yes, `client1` |
+| Channel | AmneziaWG version, `outway` UDP port, client DNS, I1 (QUIC mimicry), obfuscation level, header encryption (for 3/3.1) | `2`, random, `1.1.1.1, 1.0.0.1`, yes, `2`, no |
+| Entry N | AWG version, obfuscation level, header encryption (for 3/3.1), mode (`1` — listen, `2` — connect), subnet, UDP port, split, first client name; for `connect`, the client's `host:port` | Channel version, same as the Channel, `1`, `10.8.N.0/24`, random, yes, `client1` |
 | | "Add another entry interface?" | no |
 
 Before installing, the script shows a summary and asks for confirmation. It sets up VPS2 first, then VPS1. At the end it checks that the Channel is up: there's a handshake and ping6 works between the addresses inside the Channel.
@@ -89,15 +89,29 @@ The script creates a `doubleawg-YYYYMMDD-HHMMSS/` folder with permissions `700`:
 | Version | Config parameters |
 |---|---|
 | 1 | `Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1`–`H4` (single values) |
-| 1.5 | version 1 + `I1` |
+| 1.5 | version 1 + `I1`…`I5` (the count depends on the level) |
 | 2 | + `S3`, `S4`, `H1`–`H4` as ranges |
-| 3 | + `HeaderProtectionKey`, `ContentPaddingAddition`; `S1`–`S4` ≥ 12, `H1`–`H4` = 1…4 |
-| 3.1 | version 3 + `RandomTrailers`, `DisableCookies` |
+| 3 | + `ContentPaddingAddition`; `S4` ≥ 12; with header encryption also `HeaderProtectionKey` and `H1`–`H4` = 1…4 |
+| 3.1 | version 3 + `RandomTrailers`, `DisableCookies`, timers (`RekeyAfterTime`, `RekeyTimeout`, `RejectAfterTime`, `KeepaliveTimeout`, `MaxHandshakeAttempts`) |
 
 How the parameters are chosen:
 - values are random but stay within the protocol's constraints: handshake packet sizes never collide, `H` ranges don't overlap, and `Jmax` ≤ 1280;
-- `I1` is a packet sent before the handshake that looks like a QUIC Initial packet (1200 bytes);
-- the version 3 timers (`RekeyAfterTime` and others) aren't set, so the WireGuard defaults apply.
+- `I1` is a packet sent before the handshake that looks like a QUIC Initial packet (1200 bytes); `I2`–`I5` are short packets of the form `<r><t><rc><r>`;
+- timers are set only in version 3.1 (earlier versions keep the WireGuard defaults).
+
+### Obfuscation level and header encryption
+
+The level is chosen separately for the Channel and for each entry interface (by number: `1`, `2`, `3`). It applies to every version; the version decides which parameters exist.
+
+| Level | `Jc` | `Jmax` | `S1`/`S2`/`S3` | I packets | `ContentPaddingAddition` (3, 3.1) |
+|---|---|---|---|---|---|
+| 1 — economy | 2–3 | up to ~320 | 15–50 | `I1` | up to 24 |
+| 2 — balanced (default) | 4–6 | up to ~950 | 15–100 | `I1`–`I3` | up to 56 |
+| 3 — strong | 8–10 | up to ~1250 | 15–150 | `I1`–`I5` | up to 100 |
+
+Economy adds the least overhead traffic; strong disguises best. The **header encryption** flag (`HeaderProtectionKey`, `H1`–`H4` = 1…4) exists only in versions 3 and 3.1; without it `H1`–`H4` are ranges.
+
+To change the level on a running entry interface: `dawg-obf-regen.sh <interface> [--level 1|2|3] [--enc yes|no]`. The script rewrites the parameters in the interface config and in every client config, then restarts the interface. **Clients must be given new configs** (from `clients/<interface>/`), or they lose connectivity. Old files are kept as `*.bak-<time>`. The Channel's obfuscation can't be changed this way.
 
 Each config is tested on a temporary interface before it goes live. If the server's module doesn't support the chosen version's parameters, installation stops with a clear error.
 
@@ -119,6 +133,7 @@ sudo $D/dawg-gate-add.sh
 sudo $D/dawg-gate-add.sh --awg 2 --mode listen --net 192.168.181.0/24 --port 40005 --split yes --yes
 sudo $D/dawg-gate-add.sh --help
 sudo $D/dawg-gate-del.sh gate2                        # removes its clients too
+sudo $D/dawg-obf-regen.sh gate2 --level 3 --enc yes   # change obfuscation (give clients new configs)
 
 # clients
 sudo $D/dawg-client-add.sh gate1 phone                # listen: prints the config and a QR code (if qrencode is installed)
@@ -140,7 +155,8 @@ sudo $D/dawg-channel-del.sh [--purge]
 | Option | Meaning |
 |---|---|
 | `--awg` | `1`, `1.5`, `2`, `3`, `3.1` (default: the Channel's version) |
-| `--mode` | `listen` or `connect` |
+| `--mode` | `1`/`listen` or `2`/`connect` |
+| `--level`, `--enc yes\|no` | obfuscation level (`1`/`eco`, `2`/`balanced`, `3`/`strong`) and header encryption (AWG 3/3.1 only) |
 | `--net` | client subnet `A.B.C.D/N`, N from 8 to 30. The server takes the first address. Must not overlap other entry interfaces or the server's routes |
 | `--port` | UDP port (default: a random free port) |
 | `--mtu` | MTU for the interface and its clients (default **1280**) |
@@ -186,9 +202,11 @@ Comment or uncomment both lines, then run `sudo systemctl restart awg-quick@gate
 | Segment | MTU |
 |---|---|
 | Entry interfaces and clients | **1280** by default (`--mtu`). Reliable on mobile networks too. 1380 cuts overhead by about 7%, but the outer packet grows to 1448 bytes, which some networks drop |
-| Channel (`inway`/`outway`) | computed from the external interfaces' MTU, the transport header size (80 bytes for IPv6, 60 for IPv4) and `S4`; usually 1400 |
+| Channel (`inway`/`outway`) | computed from the smaller of the external interfaces' MTU and the measured VPS1→VPS2 path MTU, minus the transport header size (80 bytes for IPv6, 60 for IPv4) and `S4`; usually 1400 |
 
 TCP MSS clamping is enabled on both VPSes. The client's MTU must match its entry interface's MTU.
+
+**Path MTU measurement.** During installation the script asks: "measure and apply" (default) or "standard MTU" (from the interfaces' MTU). VPS1 pings VPS2 with fragmentation forbidden (`ping -M do`) and binary-searches for the largest packet that passes in both directions. If the path is narrower than the interfaces' MTU, the Channel is sized from the measured value. If ICMP is blocked and the measurement fails, the script warns and falls back to the interfaces' MTU. You can set the value by hand (`CHANNEL_PMTU=1400`) or skip the measurement (`CHANNEL_PMTU=no`); neither asks any questions. It runs once at install time: if the provider shrinks the path MTU later, the Channel has to be recreated.
 
 ## How it works
 
@@ -204,6 +222,8 @@ TCP MSS clamping is enabled on both VPSes. The client's MTU must match its entry
 **rp_filter**: the Channel interfaces have no IPv4 address, so reverse-path filtering (`rp_filter`) is turned off on them. The global `all` setting is lowered to 0, and every other interface keeps its previous level. On the Channel interfaces, AmneziaWG itself checks packet sources through `AllowedIPs`.
 
 **Firewall**: iptables rules are added from `PostUp`/`PostDown`. If ufw is installed, the script adds ufw rules tagged `DoubleAWG <interface>`. It never enables or disables ufw. **Your provider's firewall** (in the hosting control panel) has to be configured by hand: open the `outway` UDP port on VPS2 and the entry interface ports on VPS1.
+
+**File locations.** The management scripts (`dawg-*.sh`, `dawg-lib.sh`) live in `/etc/amnezia/amneziawg`, next to the interface configs. This is a deliberate departure from the FHS: by the standard, `/etc` holds configuration only, and executables go to `/usr/local/sbin` or `/usr/local/lib`. The trade-off is for simplicity: the configs' `PostUp`/`PostDown` call `dawg-entry.sh` and `dawg-exit.sh`, and keeping the whole set in one directory (`DAWG_DIR`) makes removal and reinstall easier. Security isn't affected: the directory and the scripts are owned by root with mode `700`. Don't give other users write access to this directory, because `awg-quick` runs the scripts as root. For a strict-FHS layout, the scripts would have to move to a separate directory (for example `/usr/local/lib/doubleawg/`) and the paths in `PostUp`/`PostDown` would change.
 
 ## Removal and reinstall
 

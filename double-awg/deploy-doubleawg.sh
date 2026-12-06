@@ -21,17 +21,18 @@
 #   * Если для загрузки модуля нужна перезагрузка VPS, скрипт перезагрузит узел (с подтверждением).
 #
 # На серверах рядом с конфигами (/etc/amnezia/amneziawg) остаются скрипты управления:
-#   VPS1: dawg-gate-add.sh, dawg-gate-del.sh, dawg-client-add.sh, dawg-client-del.sh, dawg-channel-del.sh
+#   VPS1: dawg-gate-add.sh, dawg-gate-del.sh, dawg-obf-regen.sh, dawg-client-add.sh, dawg-client-del.sh, dawg-channel-del.sh
 #   VPS2: dawg-exit.sh, dawg-channel-del.sh [<outway>]; состояние интерфейсов — outway.d/<имя>.env
 #
 # Машина запуска: Linux/WSL, bash 4.4+, ssh (доступ к VPS по ключу), wireguard-tools (wg), tar.
 # VPS: Ubuntu 24.04, KVM/выделенный сервер (не OpenVZ/LXC), root или sudo.
 # Необязательные переменные окружения: ENTRY_SSH, EXIT_SSH, ENTRY_SSH_PORT, EXIT_SSH_PORT, OUT_DIR,
 #   EXIT_ACTION (replace|add — действие, если на VPS2 уже есть outway), EXIT_OUTWAY (имя заменяемого/нового outway)
+#   CHANNEL_PMTU (число — MTU пути VPS1→VPS2 вручную; no — не измерять)
 #
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2.1"
+SCRIPT_VERSION="2.2"
 AWG_DIR=/etc/amnezia/amneziawg      # каталог конфигов awg-quick на серверах
 RT_BASE=7100                        # таблица маршрутизации входного интерфейса N = RT_BASE + N
 
@@ -78,63 +79,98 @@ rnd() {  # rnd MIN MAX — криптостойкое случайное цел�
 hexbytes() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 awg_ver_ok() { case ${1-} in 1|1.5|2|3|3.1) return 0 ;; esac; return 1; }
 
-# gen_obf ВЕРСИЯ [yes|no для I1] — параметры обфускации в переменные O_*; ключ HP берется из $KEYGEN
+# gen_obf ВЕРСИЯ [yes|no для I-пакетов] [eco|balanced|strong] [yes|no шифрование заголовков]
+#   Параметры обфускации — в переменные O_*; ключ HP берется из $KEYGEN.
+#   Уровень: eco — минимум служебного трафика (1 I-пакет, малый джанк), balanced — по умолчанию (I1-I3),
+#            strong — максимум маскировки (I1-I5, большой джанк и padding).
+#   Шифрование заголовков (HeaderProtectionKey, H1-H4 = 1..4) — только для 3 и 3.1; для остальных игнорируется.
 #   1   : Jc Jmin Jmax S1 S2 H1-H4 (одиночные значения)
-#   1.5 : 1 + I1
+#   1.5 : 1 + I1..In
 #   2   : + S3 S4, H1-H4 диапазонами
-#   3   : + HeaderProtectionKey, ContentPaddingAddition; S1-S4 >= 12, H1-H4 = 1..4
-#   3.1 : 3 + RandomTrailers, DisableCookies
+#   3   : 2 + ContentPaddingAddition (S4 >= 12); с шифрованием заголовков: HeaderProtectionKey, H1-H4 = 1..4
+#   3.1 : 3 + RandomTrailers, DisableCookies, таймеры (Rekey*, RejectAfterTime, KeepaliveTimeout, MaxHandshakeAttempts)
 gen_obf() {
-  local ver=$1 use_i1=${2:-yes} lo=5 hi=2147483647 band i j tmp blo w s fb
+  local ver=$1 use_i1=${2:-yes} lvl=${3:-balanced} enc=${4:-no} lo=5 hi=2147483647 band i j tmp blo w s fb a b
+  local jc0 jc1 jn0 jn1 jx0 jx1 sm s4a s4b ni c0 c1 c2 c3
   local -a order=(0 1 2 3) hh=()
-  O_JC=$(rnd 4 8); O_JMIN=$(rnd 40 90); O_JMAX=$(rnd $(( O_JMIN + 150 )) 1000)
-  O_S1=$(rnd 15 150)
-  while :; do O_S2=$(rnd 15 150); [ $(( O_S1 + 148 )) -ne $(( O_S2 + 92 )) ] && break; done
-  O_S3=""; O_S4=""; O_I1=""; O_HPK=""; O_CPA=""; O_RT=""; O_DC=""
+  case $lvl in
+    eco)      jc0=2; jc1=3;  jn0=40;  jn1=70;  jx0=80;  jx1=250; sm=50;  s4a=4;  s4b=8;  ni=1; c0=0;  c1=8;  c2=16; c3=24 ;;
+    strong)   jc0=8; jc1=10; jn0=200; jn1=300; jx0=850; jx1=950; sm=150; s4a=12; s4b=16; ni=5; c0=15; c1=22; c2=80; c3=100 ;;
+    *)        jc0=4; jc1=6;  jn0=100; jn1=150; jx0=600; jx1=800; sm=100; s4a=8;  s4b=12; ni=3; c0=8;  c1=16; c2=40; c3=56 ;;
+  esac
+  case $ver in 3|3.1) ;; *) enc=no ;; esac
+  O_JC=$(rnd "$jc0" "$jc1"); O_JMIN=$(rnd "$jn0" "$jn1"); O_JMAX=$(( O_JMIN + $(rnd "$jx0" "$jx1") ))
+  O_S1=$(rnd 15 "$sm")
+  while :; do O_S2=$(rnd 15 "$sm"); [ $(( O_S1 + 148 )) -ne $(( O_S2 + 92 )) ] && break; done
+  O_S3=""; O_S4=""; O_I=""; O_HPK=""; O_CPA=""; O_RT=""; O_DC=""; O_TIMERS=""
   case $ver in
     2|3|3.1)
       while :; do
-        O_S3=$(rnd 15 150)
+        O_S3=$(rnd 15 "$sm")
         [ $(( O_S3 + 64 )) -ne $(( O_S1 + 148 )) ] && [ $(( O_S3 + 64 )) -ne $(( O_S2 + 92 )) ] && break
       done
-      if [ "$ver" = 2 ]; then O_S4=$(rnd 4 16); else O_S4=$(rnd 12 24); fi
+      if [ "$ver" = 2 ]; then O_S4=$(rnd "$s4a" "$s4b")
+      else
+        case $lvl in eco) O_S4=$(rnd 12 14) ;; strong) O_S4=$(rnd 22 32) ;; *) O_S4=$(rnd 15 20) ;; esac
+      fi
       ;;
   esac
-  case $ver in
-    3|3.1) hh=(1 2 3 4) ;;   # при Header Protection тип сообщения скрыт шифрованием заголовка
-    *)
-      band=$(( (hi - lo + 1) / 4 ))
-      for (( i = 3; i > 0; i-- )); do j=$(rnd 0 "$i"); tmp=${order[i]}; order[i]=${order[j]}; order[j]=$tmp; done
-      for i in 0 1 2 3; do
-        blo=$(( lo + order[i] * band ))
-        if [ "$ver" = 2 ]; then
-          w=$(rnd 1000000 50000000); s=$(rnd "$blo" $(( blo + band - w - 1 ))); hh[i]="$s-$(( s + w ))"
-        else
-          hh[i]=$(rnd "$blo" $(( blo + band - 1 )))
-        fi
-      done
-      ;;
-  esac
+  if [ "$enc" = yes ]; then
+    hh=(1 2 3 4)   # при Header Protection тип сообщения скрыт шифрованием заголовка
+  else
+    band=$(( (hi - lo + 1) / 4 ))
+    for (( i = 3; i > 0; i-- )); do j=$(rnd 0 "$i"); tmp=${order[i]}; order[i]=${order[j]}; order[j]=$tmp; done
+    for i in 0 1 2 3; do
+      blo=$(( lo + order[i] * band ))
+      if [ "$ver" != 1 ] && [ "$ver" != 1.5 ]; then
+        w=$(rnd 1000000 50000000); s=$(rnd "$blo" $(( blo + band - w - 1 ))); hh[i]="$s-$(( s + w ))"
+      else
+        hh[i]=$(rnd "$blo" $(( blo + band - 1 )))
+      fi
+    done
+  fi
   O_H1=${hh[0]}; O_H2=${hh[1]}; O_H3=${hh[2]}; O_H4=${hh[3]}
   if [ "$use_i1" = yes ] && [ "$ver" != 1 ]; then
-    # CPS-пакет перед рукопожатием: имитация QUIC Initial (long header, v1, DCID 8 байт, 1200 байт)
+    # I1 — имитация QUIC Initial (long header, v1, DCID 8 байт, 1200 байт); I2..In — короткие CPS-пакеты
     fb=$(printf '%02x' "$(rnd 192 207)")
-    O_I1="<b 0x${fb}0000000108><r 8><b 0x0000449e><r 1000><r 182>"
+    O_I="I1 = <b 0x${fb}0000000108><r 8><b 0x0000449e><r 1000><r 182>"
+    for (( i = 2; i <= ni; i++ )); do
+      O_I+=$'\n'"I$i = <r $(rnd 40 100)><t><rc $(rnd 4 16)><r $(rnd 9 45)>"
+    done
   fi
-  case $ver in 3|3.1) O_HPK=$($KEYGEN); O_CPA="0-$(rnd 8 32)" ;; esac
-  if [ "$ver" = 3.1 ]; then O_RT=on; O_DC=on; fi
+  case $ver in 3|3.1)
+    [ "$enc" = yes ] && O_HPK=$($KEYGEN)
+    O_CPA="$(rnd "$c0" "$c1")-$(rnd "$c2" "$c3")"
+  ;; esac
+  if [ "$ver" = 3.1 ]; then
+    O_RT=on; O_DC=on
+    a=$(rnd 98 112);  b=$(( a + $(rnd 18 24) ));  O_TIMERS="RekeyAfterTime = $a-$b"
+    a=$(rnd 2 5);     b=$(( a + $(rnd 1 2) ));    O_TIMERS+=$'\n'"RekeyTimeout = $a-$b"
+    a=$(rnd 150 156); b=$(( a + $(rnd 10 16) ));  O_TIMERS+=$'\n'"RejectAfterTime = $a-$b"
+    a=$(rnd 6 8);     b=$(rnd 14 16);             O_TIMERS+=$'\n'"KeepaliveTimeout = $a-$b"
+    a=$(rnd 15 17);   b=$(( a + $(rnd 3 5) ));    O_TIMERS+=$'\n'"MaxHandshakeAttempts = $a-$b"
+  fi
+  return 0
 }
 obf_lines() {
   printf 'Jc = %s\nJmin = %s\nJmax = %s\n' "$O_JC" "$O_JMIN" "$O_JMAX"
   printf 'S1 = %s\nS2 = %s\n' "$O_S1" "$O_S2"
   if [ -n "$O_S3" ]; then printf 'S3 = %s\nS4 = %s\n' "$O_S3" "$O_S4"; fi
   printf 'H1 = %s\nH2 = %s\nH3 = %s\nH4 = %s\n' "$O_H1" "$O_H2" "$O_H3" "$O_H4"
-  if [ -n "$O_I1" ]; then printf 'I1 = %s\n' "$O_I1"; fi
-  if [ -n "$O_HPK" ]; then printf 'HeaderProtectionKey = %s\nContentPaddingAddition = %s\n' "$O_HPK" "$O_CPA"; fi
+  if [ -n "$O_I" ]; then printf '%s\n' "$O_I"; fi
+  if [ -n "$O_CPA" ]; then printf 'ContentPaddingAddition = %s\n' "$O_CPA"; fi
+  if [ -n "$O_HPK" ]; then printf 'HeaderProtectionKey = %s\n' "$O_HPK"; fi
+  if [ -n "$O_TIMERS" ]; then printf '%s\n' "$O_TIMERS"; fi
   if [ -n "$O_RT" ]; then printf 'RandomTrailers = %s\nDisableCookies = %s\n' "$O_RT" "$O_DC"; fi
   return 0
 }
 obf_s4() { echo "${O_S4:-0}"; }
+obf_level_norm() {  # 1|eco → eco, 2|balanced → balanced, 3|strong → strong; иначе код 1
+  case ${1,,} in 1|eco) echo eco ;; 2|balanced) echo balanced ;; 3|strong) echo strong ;; *) return 1 ;; esac
+}
+obf_yn() {  # yes|y|д|да → yes, иначе no
+  case ${1,,} in yes|y|д|да) echo yes ;; *) echo no ;; esac
+}
 
 # ── IPv4-подсети ──
 ip2int() { local a b c d; IFS=. read -r a b c d <<< "$1"; echo $(( (10#$a << 24) + (10#$b << 16) + (10#$c << 8) + 10#$d )); }
@@ -164,7 +200,7 @@ net_conflict() {  # net_conflict CIDR "список подсетей" — выв
   done
   return 1
 }
-SHARED_FUNCS="rnd hexbytes awg_ver_ok gen_obf obf_lines obf_s4 ip2int int2ip cidr_parse cidr_overlap net_conflict"
+SHARED_FUNCS="rnd hexbytes awg_ver_ok gen_obf obf_lines obf_s4 obf_level_norm obf_yn ip2int int2ip cidr_parse cidr_overlap net_conflict"
 
 # ─────────────────────────────── локальные утилиты ───────────────────────────────
 KEYGEN="wg genkey"
@@ -429,6 +465,21 @@ confirm_node() {
 }
 
 link_on_node() { [[ " $(nfo "$1" LINKS) " == *" $2 "* ]]; }
+
+ask_obf() {  # ask_obf VAR_УРОВЕНЬ VAR_ШИФР ВЕРСИЯ_AWG УРОВЕНЬ_ПО_УМОЛЧАНИЮ ШИФР_ПО_УМОЛЧАНИЮ [отступ]
+  local __lv=$1 __en=$2 __ver=$3 __a __n __d __pre=${6-}
+  case $4 in eco) __d=1 ;; strong) __d=3 ;; *) __d=2 ;; esac
+  while :; do
+    ask __a "${__pre}Уровень обфускации: 1 — экономный, 2 — сбалансированный, 3 — усиленный" "$__d"
+    __n=$(obf_level_norm "$__a") && break
+    warn "Допустимо: 1, 2 или 3"
+  done
+  printf -v "$__lv" '%s' "$__n"
+  printf -v "$__en" '%s' no
+  case $__ver in
+    3|3.1) if confirm "${__pre}Шифрование заголовков (HeaderProtectionKey; нужен клиент с его поддержкой)?" "$([[ $5 == yes ]] && echo Y || echo N)"; then printf -v "$__en" '%s' yes; fi ;;
+  esac
+}
 
 ask_awg_version() {  # ask_awg_version VAR "вопрос" ПО_УМОЛЧАНИЮ
   local __v=$1 __a
@@ -981,6 +1032,7 @@ src_gate_add() {
 #   dawg-gate-add.sh --awg 2 --mode listen --port 40002 --split yes --yes
 # Параметры: --awg 1|1.5|2|3|3.1  --mode listen|connect  --net A.B.C.D/N  --port N  --num N
 #            --dns "..."  --split yes|no  --i1 yes|no  --yes (без вопросов, значения по умолчанию)
+#            --level 1|2|3 (eco|balanced|strong: экономный, сбалансированный, усиленный)  --enc yes|no (шифрование заголовков, AWG 3/3.1)
 #   listen  — клиенты подключаются к серверу (у клиента Endpoint сервера)
 #   connect — сервер подключается к клиентам (у клиента ListenPort, у сервера Endpoint клиента)
 #   --net   — подсеть клиентов (/8../30), не пересекающаяся с другими; адрес сервера — первый в подсети.
@@ -991,7 +1043,7 @@ set -Eeuo pipefail
 . "${DAWG_DIR:-/etc/amnezia/amneziawg}/dawg-lib.sh"
 need_root; need_role entry
 
-AWGV=""; MODE=""; PORT=""; NUM=""; DNS=""; SPLIT=""; USE_I1=""; NET=""; MTU=""; YES=no
+AWGV=""; MODE=""; PORT=""; NUM=""; DNS=""; SPLIT=""; USE_I1=""; LEVEL=""; ENC=""; NET=""; MTU=""; YES=no
 while [ $# -gt 0 ]; do
   case $1 in
     --awg)   AWGV=${2-};   shift 2 ;;
@@ -1003,8 +1055,10 @@ while [ $# -gt 0 ]; do
     --dns)   DNS=${2-};    shift 2 ;;
     --split) SPLIT=${2-};  shift 2 ;;
     --i1)    USE_I1=${2-}; shift 2 ;;
+    --level) LEVEL=${2-};  shift 2 ;;
+    --enc)   ENC=${2-};    shift 2 ;;
     --yes|-y) YES=yes; shift ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) die "неизвестный параметр: $1 (см. --help)" ;;
   esac
 done
@@ -1057,8 +1111,8 @@ if c=$(net_conflict "$NET" "$used_nets"); then die "подсеть $NET пере
 if c=$(net_conflict "$NET" "$sys_nets"); then die "подсеть $NET пересекается с маршрутом на сервере ($c)"; fi
 opt AWGV   "  Версия AmneziaWG (1, 1.5, 2, 3, 3.1)" "$CHANNEL_AWG"
 awg_ver_ok "$AWGV" || die "версия AWG: 1, 1.5, 2, 3 или 3.1"
-opt MODE   "  Режим: listen — клиенты подключаются к серверу; connect — сервер подключается к клиентам" listen
-case $MODE in listen|connect) ;; *) die "режим: listen или connect" ;; esac
+opt MODE   "  Режим: 1 — клиенты подключаются к серверу (listen); 2 — сервер подключается к клиентам (connect)" 1
+case $MODE in 1|listen) MODE=listen ;; 2|connect) MODE=connect ;; *) die "режим: 1 (listen) или 2 (connect)" ;; esac
 opt PORT   "  UDP-порт интерфейса" "$(rand_port)"
 { [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; } || die "некорректный порт: $PORT"
 ! port_busy "$PORT" || die "порт $PORT/udp уже занят"
@@ -1067,9 +1121,15 @@ opt DNS    "  DNS для клиентов" "$DEFAULT_DNS"
 opt SPLIT  "  Split: российские IP напрямую, остальное в Канал (yes/no)" yes
 case ${SPLIT,,} in yes|y|д|да) SPLIT=yes ;; no|n|н|нет) SPLIT=no ;; *) die "split: yes или no" ;; esac
 opt USE_I1 "  I1 — имитация QUIC Initial перед рукопожатием (yes/no)" "$DEFAULT_I1"
-case ${USE_I1,,} in yes|y|д|да) USE_I1=yes ;; *) USE_I1=no ;; esac
+USE_I1=$(obf_yn "$USE_I1")
+opt LEVEL  "  Уровень обфускации: 1 — экономный, 2 — сбалансированный, 3 — усиленный" "$(case ${DEFAULT_LEVEL:-balanced} in eco) echo 1 ;; strong) echo 3 ;; *) echo 2 ;; esac)"
+LEVEL=$(obf_level_norm "$LEVEL") || die "уровень: 1 (eco), 2 (balanced) или 3 (strong)"
+case $AWGV in
+  3|3.1) opt ENC "  Шифрование заголовков (yes/no)" "${DEFAULT_ENC:-no}"; ENC=$(obf_yn "$ENC") ;;
+  *) ENC=no ;;
+esac
 
-gen_obf "$AWGV" "$USE_I1"
+gen_obf "$AWGV" "$USE_I1" "$LEVEL" "$ENC"
 MTU=${MTU:-1280}
 { [[ $MTU =~ ^[0-9]+$ ]] && [ "$MTU" -ge 1280 ]; } || die "MTU: число не меньше 1280"
 if [ "$MTU" -gt "$INWAY_MTU" ]; then warn "MTU $MTU больше MTU Канала ($INWAY_MTU) — уменьшено до $INWAY_MTU"; MTU=$INWAY_MTU; fi
@@ -1102,7 +1162,8 @@ install -d -m 700 "$D/dawg-gates" "$D/clients"
   echo "# Клиенты: $D/dawg-client-add.sh $NAME <имя>   |   $D/dawg-client-del.sh $NAME <имя>"
 } > "$D/$NAME.conf"
 printf '%s=%q\n' GATE_NAME "$NAME" GATE_NUM "$NUM" GATE_AWG "$AWGV" GATE_MODE "$MODE" GATE_PORT "$PORT" \
-  GATE_NET "$NET" GATE_IP "$GIP" GATE_MTU "$MTU" GATE_DNS "$DNS" > "$D/dawg-gates/$NAME.env"
+  GATE_NET "$NET" GATE_IP "$GIP" GATE_MTU "$MTU" GATE_DNS "$DNS" \
+  GATE_LEVEL "$LEVEL" GATE_ENC "$ENC" GATE_I1 "$USE_I1" > "$D/dawg-gates/$NAME.env"
 
 if ! awg_check_conf "$D/$NAME.conf"; then
   mv -f "$D/$NAME.conf" "$D/$NAME.conf.rejected"; rm -f "$D/dawg-gates/$NAME.env"
@@ -1145,6 +1206,84 @@ rm -f "$D/dawg-gates/$G.env"
 systemctl reset-failed "awg-quick@$G" 2>/dev/null || true
 log "Входной интерфейс $G удален"
 GDEL
+}
+
+src_obf_regen() {
+  cat <<'OREG'
+#!/bin/bash
+# DoubleAWG: перегенерировать параметры обфускации входного интерфейса (VPS1) и всех его клиентов.
+#   dawg-obf-regen.sh <интерфейс> [--level 1|2|3] [--enc yes|no] [--i1 yes|no] [--yes]
+#   --level — уровень: 1 экономный (eco), 2 сбалансированный (balanced), 3 усиленный (strong)
+#   --enc   — шифрование заголовков (HeaderProtectionKey), только для AWG 3 и 3.1
+#   Не указанные параметры берутся из текущих настроек интерфейса (dawg-gates/<интерфейс>.env).
+# Конфиги клиентов в clients/<интерфейс>/*.conf обновляются — их нужно выдать клиентам заново
+# (старые конфиги перестанут работать). Ключи, адреса, Endpoint и список клиентов не меняются.
+set -Eeuo pipefail
+. "${DAWG_DIR:-/etc/amnezia/amneziawg}/dawg-lib.sh"
+need_root; need_role entry
+if [ $# -lt 1 ]; then sed -n '2,9p' "$0"; echo "Входные интерфейсы: $(gates_all | tr '\n' ' ')"; exit 1; fi
+G=$1; shift
+LEVEL=""; ENC=""; USE_I1=""; YES=no
+while [ $# -gt 0 ]; do
+  case $1 in
+    --level) LEVEL=${2-}; shift 2 ;;
+    --enc)   ENC=${2-};   shift 2 ;;
+    --i1)    USE_I1=${2-}; shift 2 ;;
+    --yes|-y) YES=yes; shift ;;
+    *) die "неизвестный параметр: $1" ;;
+  esac
+done
+[ -f "$D/dawg-gates/$G.env" ] || die "нет входного интерфейса $G (есть: $(gates_all | tr '\n' ' '))"
+CONF="$D/$G.conf"
+[ -f "$CONF" ] || die "нет конфига $CONF"
+GATE_LEVEL=""; GATE_ENC=""; GATE_I1=""
+. "$D/dawg-gates/$G.env"
+[ -n "$LEVEL" ] || LEVEL=${GATE_LEVEL:-${DEFAULT_LEVEL:-balanced}}
+[ -n "$ENC" ] || ENC=${GATE_ENC:-${DEFAULT_ENC:-no}}
+[ -n "$USE_I1" ] || USE_I1=${GATE_I1:-${DEFAULT_I1:-yes}}
+LEVEL=$(obf_level_norm "$LEVEL") || die "уровень: 1 (eco), 2 (balanced) или 3 (strong)"
+ENC=$(obf_yn "$ENC"); USE_I1=$(obf_yn "$USE_I1")
+case $GATE_AWG in 3|3.1) ;; *) if [ "$ENC" = yes ]; then warn "шифрование заголовков есть только в AWG 3/3.1 (у $G версия $GATE_AWG) — отключено"; fi; ENC=no ;; esac
+if [ "$YES" != yes ]; then
+  confirm "Перегенерировать обфускацию $G (AWG $GATE_AWG, уровень $LEVEL, шифрование заголовков $ENC)? Все клиенты потеряют связь до замены конфигов" N || exit 1
+fi
+
+gen_obf "$GATE_AWG" "$USE_I1" "$LEVEL" "$ENC"
+NEW=$(obf_lines)
+
+# Заменяет блок параметров обфускации в файле: первая obf-строка -> новый блок, остальные удаляются.
+regen_file() {
+  NEW="$NEW" awk -v keys="^($OBF_KEYS)[ \t]*=" '
+    $0 ~ keys { if (!done) { print ENVIRON["NEW"]; done = 1 } ; next }
+    { print }
+    END { exit done ? 0 : 3 }' "$1"
+}
+
+umask 077
+TD=$(mktemp -d); TMP="$TD/rgn.conf"; trap 'rm -rf "$TD"' EXIT   # короткое имя: awg-quick берет из него имя интерфейса
+regen_file "$CONF" > "$TMP" || die "в $CONF не найдены параметры обфускации"
+awg_check_conf "$TMP" || die "AmneziaWG на сервере не принял новые параметры (версия $GATE_AWG, уровень $LEVEL); конфиг не изменен"
+
+STAMP=$(date +%s)
+cp -a "$CONF" "$CONF.bak-$STAMP"
+cat "$TMP" > "$CONF"
+n=0
+for f in "$D/clients/$G"/*.conf; do
+  [ -f "$f" ] || continue
+  regen_file "$f" > "$TMP" || { warn "в $f нет параметров обфускации — пропущен"; continue; }
+  cp -a "$f" "$f.bak-$STAMP"
+  cat "$TMP" > "$f"
+  n=$(( n + 1 ))
+done
+sed -i -E '/^GATE_(LEVEL|ENC|I1)=/d' "$D/dawg-gates/$G.env"
+printf '%s=%q\n' GATE_LEVEL "$LEVEL" GATE_ENC "$ENC" GATE_I1 "$USE_I1" >> "$D/dawg-gates/$G.env"
+
+if link_exists "$G"; then
+  systemctl restart "awg-quick@$G" || warn "не удалось перезапустить awg-quick@$G"
+fi
+log "Обфускация $G обновлена: AWG $GATE_AWG, уровень $LEVEL, шифрование заголовков $ENC; клиентских конфигов: $n"
+log "Выдайте клиентам новые конфиги из $D/clients/$G/ (резервные копии старых: *.bak-$STAMP)"
+OREG
 }
 
 src_client_add() {
@@ -1205,9 +1344,14 @@ umask 077
   echo "PublicKey = $PUB"
   echo "PresharedKey = $PSK"
   echo "AllowedIPs = $CIP/32"
+  # Endpoint и PersistentKeepalive — всегда в конфиге: активны в режиме connect, иначе закомментированы
+  # (чтобы сменить направление: раскомментировать/закомментировать и systemctl restart awg-quick@$G)
   if [ "$GATE_MODE" = connect ]; then
     echo "Endpoint = $EP"
     echo "PersistentKeepalive = 25"
+  else
+    echo "#Endpoint = host:port клиента"
+    echo "#PersistentKeepalive = 25"
   fi
 } >> "$CONF"
 
@@ -1534,6 +1678,47 @@ AFTER
 }
 
 # ═════════════════════════ генерация локальных файлов ═════════════════════════
+# measure_pmtu — измерить MTU пути VPS1 -> VPS2 (ping с запретом фрагментации, двоичный поиск) в PMTU.
+# Размер пакета проверяется в обе стороны (echo-ответ той же длины). Если ICMP закрыт — PMTU пуст,
+# и MTU Канала считается только по MTU внешних интерфейсов. Выбор у пользователя: «измерить и
+# применить» или стандартный MTU. CHANNEL_PMTU=<число> в окружении задает значение
+# вручную (без вопросов), CHANNEL_PMTU=no отключает измерение (без вопросов).
+measure_pmtu() {
+  local fam addr lo hi out
+  PMTU=""
+  case ${PMTU_ENV-} in
+    no) return 0 ;;
+    ''|*[!0-9]*) ;;
+    *) PMTU=$PMTU_ENV; ok "MTU пути VPS1 -> VPS2 задан вручную: $PMTU"; return 0 ;;
+  esac
+  if [[ $TRANSPORT == 6 ]]; then
+    fam=6; addr=${N_IP6[exit]}; lo=1280; hi=${N_MTU6[entry]}; (( hi <= N_MTU6[exit] )) || hi=${N_MTU6[exit]}
+  else
+    fam=4; addr=${N_PUB4[exit]}; lo=576;  hi=${N_MTU4[entry]}; (( hi <= N_MTU4[exit] )) || hi=${N_MTU4[exit]}
+  fi
+  confirm "Измерить MTU пути VPS1 -> VPS2 и применить к Каналу (ping с запретом фрагментации, до ~20 с)? Нет — стандартный MTU по интерфейсам" Y || return 0
+  info "Измерение MTU пути VPS1 -> VPS2 ($addr, IPv$fam)..."
+  out=$(ssh_cmd entry "bash -s -- $fam '$addr' $lo $hi" 2>/dev/null <<'PMTU' || true
+fam=$1; addr=$2; lo=$3; hi=$4
+if [ "$fam" = 6 ]; then hdr=48; else hdr=28; fi
+probe() { ping -"$fam" -M do -s $(( $1 - hdr )) -c 2 -W 1 -q "$addr" >/dev/null 2>&1; }
+if probe "$hi"; then echo "$hi"; exit 0; fi
+probe "$lo" || exit 1
+while [ $(( hi - lo )) -gt 1 ]; do
+  mid=$(( (lo + hi) / 2 ))
+  if probe "$mid"; then lo=$mid; else hi=$mid; fi
+done
+echo "$lo"
+PMTU
+)
+  if [[ $out =~ ^[0-9]+$ ]]; then
+    PMTU=$out
+    ok "MTU пути VPS1 -> VPS2: $PMTU (MTU интерфейсов: $hi)"
+  else
+    warn "MTU пути измерить не удалось (ICMP закрыт?) — MTU Канала считается по MTU интерфейсов"
+  fi
+}
+
 gen_all() {
   OUTWAY_PRIV=$(wg genkey); OUTWAY_PUB=$(pubkey "$OUTWAY_PRIV")
   INWAY_PRIV=$(wg genkey);  INWAY_PUB=$(pubkey "$INWAY_PRIV")
@@ -1546,7 +1731,7 @@ gen_all() {
     for k in "${G_PRIV[i]}" "${G_PUB[i]}" "${C_PRIV[i]}" "${C_PUB[i]}" "${C_PSK[i]}"; do is_key "$k" || die "wg сгенерировал некорректный ключ"; done
   done
 
-  gen_obf "$CH_AWG" "$USE_I1"
+  gen_obf "$CH_AWG" "$USE_I1" "$CH_LEVEL" "$CH_ENC"
   # у каждого Канала своя ULA /64; она не должна совпадать с ULA других outway-интерфейсов этого VPS2
   gen_ula "$(exit_outway_ulas "$EXIT_REPLACED")"
   OUTWAY_IP6="${ULA_NET}::1"; INWAY_IP6="${ULA_NET}::2"
@@ -1559,6 +1744,10 @@ gen_all() {
     m1=${N_MTU4[entry]}; m2=${N_MTU4[exit]}; OVERHEAD=60
   fi
   WAN_MTU=$(( m1 < m2 ? m1 : m2 ))
+  if [[ -n ${PMTU-} ]] && (( PMTU < WAN_MTU )); then
+    info "MTU пути ($PMTU) меньше MTU интерфейсов ($WAN_MTU) — используется $PMTU"
+    WAN_MTU=$PMTU
+  fi
   CH_MTU=$(( (WAN_MTU - OVERHEAD - s4) / 8 * 8 ))
   (( CH_MTU >= 1280 )) || warn "MTU Канала получился $CH_MTU (< 1280) — проверьте MTU внешних интерфейсов"
 }
@@ -1625,12 +1814,13 @@ write_local_files() {
     echo "# DoubleAWG: параметры входного узла (deploy-doubleawg.sh v$SCRIPT_VERSION, $(date '+%F %T'))"
     printf '%s=%q\n' DAWG_ROLE entry INWAY_IF "$INWAY_IF" WAN_IF "${N_IF4[entry]}" PUB4 "${N_PUB4[entry]}" \
       CHANNEL_AWG "$CH_AWG" INWAY_MTU "$CH_MTU" GATE_PREFIX "$GATE_PREFIX" \
-      RT_BASE "$RT_BASE" PEER6 "$OUTWAY_IP6" DEFAULT_DNS "$CLIENT_DNS" DEFAULT_I1 "$USE_I1"
+      RT_BASE "$RT_BASE" PEER6 "$OUTWAY_IP6" DEFAULT_DNS "$CLIENT_DNS" DEFAULT_I1 "$USE_I1" DEFAULT_LEVEL "$CH_LEVEL" DEFAULT_ENC "$CH_ENC"
   } > "$de/dawg.env"
   src_lib         > "$de/dawg-lib.sh"
   src_entry_hooks > "$de/dawg-entry.sh"
   src_gate_add    > "$de/dawg-gate-add.sh"
   src_gate_del    > "$de/dawg-gate-del.sh"
+  src_obf_regen   > "$de/dawg-obf-regen.sh"
   src_client_add  > "$de/dawg-client-add.sh"
   src_client_del  > "$de/dawg-client-del.sh"
   src_channel_del > "$de/dawg-channel-del.sh"
@@ -1678,7 +1868,7 @@ X
     printf 'IFACES=%q\nRUNID=%q\nGATE_CONFS=%q\n' "$ifs" "$RUNID" "${confs# }"
     emit_head; emit_cleanup; emit_install
     local f
-    for f in dawg-lib.sh dawg-entry.sh dawg-gate-add.sh dawg-gate-del.sh dawg-client-add.sh dawg-client-del.sh dawg-channel-del.sh; do
+    for f in dawg-lib.sh dawg-entry.sh dawg-gate-add.sh dawg-gate-del.sh dawg-obf-regen.sh dawg-client-add.sh dawg-client-del.sh dawg-channel-del.sh; do
       emit_file "$AWG_DIR/$f" 700 "$OUT/servers/entry/$f"
     done
     emit_file "$AWG_DIR/dawg.env"        600 "$OUT/servers/entry/dawg.env"
@@ -1740,8 +1930,9 @@ fi
 X
     for (( i = 1; i <= NG; i++ )); do
       printf 'log %q\n' "Входной интерфейс ${GATE_PREFIX}$i"
-      printf 'GATE_PRIV=%q "$D/dawg-gate-add.sh" --num %q --awg %q --mode %q --net %q --port %q --split %q --i1 %q --dns %q --yes\n' \
-        "${G_PRIV[i]}" "$i" "${G_AWG[i]}" "${G_MODE[i]}" "${G_NET[i]}" "${G_PORT[i]}" "${G_SPLIT[i]}" "$USE_I1" "$CLIENT_DNS"
+      printf 'GATE_PRIV=%q "$D/dawg-gate-add.sh" --num %q --awg %q --mode %q --net %q --port %q --split %q --i1 %q --level %q --enc %q --dns %q --yes\n' \
+        "${G_PRIV[i]}" "$i" "${G_AWG[i]}" "${G_MODE[i]}" "${G_NET[i]}" "${G_PORT[i]}" "${G_SPLIT[i]}" "$USE_I1" \
+        "${G_LEVEL[i]}" "${G_ENC[i]}" "$CLIENT_DNS"
       if [[ ${G_MODE[i]} == connect ]]; then
         printf 'CLIENT_PRIV=%q CLIENT_PSK=%q "$D/dawg-client-add.sh" %q %q --endpoint %q --quiet\n' \
           "${C_PRIV[i]}" "${C_PSK[i]}" "${GATE_PREFIX}$i" "${G_CLIENT[i]}" "${G_CEP[i]}"
@@ -1850,6 +2041,7 @@ write_result() {
     echo "=== СКРИПТЫ НА СЕРВЕРАХ ($AWG_DIR, запуск через sudo) ==="
     echo "VPS1  dawg-gate-add.sh                         — добавить входной интерфейс (интерактивно или --help)"
     echo "VPS1  dawg-gate-del.sh <интерфейс>             — удалить входной интерфейс и его клиентов"
+      echo "VPS1  dawg-obf-regen.sh <интерфейс> [--level 1|2|3] [--enc yes|no] — перегенерировать обфускацию интерфейса и его клиентов (клиентам выдать конфиги заново)"
     echo "VPS1  dawg-client-add.sh <интерфейс> <имя>     — добавить клиента (конфиг в clients/<интерфейс>/<имя>.conf)"
     echo "      (для режима connect: --endpoint host:port — где слушает клиент)"
     echo "VPS1  dawg-client-del.sh <интерфейс> <имя>     — удалить клиента"
@@ -1934,6 +2126,9 @@ main() {
     fi
   fi
 
+  PMTU_ENV=${CHANNEL_PMTU-}
+  measure_pmtu
+
   # ── 4. Имена интерфейсов ──
   printf '\n%sИмена интерфейсов%s\n' "$C_B" "$C_0" >&2
   choose_exit_action   # EXIT_ACTION (new|replace|add), OUTWAY_IF, OUTWAY_NUM, EXIT_OLD_PORT, EXIT_REPLACED
@@ -1964,9 +2159,10 @@ main() {
   ask CLIENT_DNS "DNS для клиентов" "1.1.1.1, 1.0.0.1"
   USE_I1=no
   if confirm "Добавлять I1 (имитация QUIC Initial перед рукопожатием; для версий 1.5+)?" Y; then USE_I1=yes; fi
+  ask_obf CH_LEVEL CH_ENC "$CH_AWG" balanced no
 
   # ── 6. Входные интерфейсы ──
-  declare -ga G_AWG=() G_MODE=() G_PORT=() G_NET=() G_SPLIT=() G_CLIENT=() G_CEP=() G_PRIV=() G_PUB=() C_PRIV=() C_PUB=() C_PSK=()
+  declare -ga G_AWG=() G_MODE=() G_PORT=() G_NET=() G_SPLIT=() G_CLIENT=() G_CEP=() G_LEVEL=() G_ENC=() G_PRIV=() G_PUB=() C_PRIV=() C_PUB=() C_PSK=()
   NG=0
   local used=" $OUTWAY_PORT " p name r sys_nets="" new_nets="" net c x
   # маршруты VPS1, кроме тех, что исчезнут при установке (интерфейсы, которые будут пересозданы или удалены)
@@ -2002,10 +2198,11 @@ main() {
       warn "На VPS1 уже есть интерфейс $name — он будет остановлен и перезаписан."
     fi
     ask_awg_version "G_AWG[$NG]" "  Версия AmneziaWG (1, 1.5, 2, 3, 3.1)" "$CH_AWG"
+    ask_obf "G_LEVEL[$NG]" "G_ENC[$NG]" "${G_AWG[NG]}" "$CH_LEVEL" "$CH_ENC" "  "
     while :; do
-      ask "G_MODE[$NG]" "  Режим: listen — клиенты подключаются к серверу; connect — сервер подключается к клиенту" "listen"
-      [[ ${G_MODE[NG]} == listen || ${G_MODE[NG]} == connect ]] && break
-      warn "Допустимо: listen или connect"
+      ask "G_MODE[$NG]" "  Режим: 1 — клиенты подключаются к серверу (listen); 2 — сервер подключается к клиенту (connect)" "1"
+      case ${G_MODE[NG]} in 1|listen) G_MODE[NG]=listen; break ;; 2|connect) G_MODE[NG]=connect; break ;; esac
+      warn "Допустимо: 1 или 2"
     done
     p=$(rnd 20000 60999); while [[ $used == *" $p "* ]]; do p=$(rnd 20000 60999); done
     ask "G_PORT[$NG]" "  UDP-порт $name" "$p"
@@ -2046,7 +2243,8 @@ main() {
   esac
   printf '  Выход в интернет: %s через %s (NAT)\n' "${N_PUB4[exit]}" "${N_IF4[exit]}" >&2
   for (( i = 1; i <= NG; i++ )); do
-    printf '  %s: AWG %s, %s, порт %s, сеть %s, split %s, клиент %s%s\n' "${GATE_PREFIX}$i" "${G_AWG[i]}" "${G_MODE[i]}" \
+    printf '  %s: AWG %s, %s, обфускация %s%s, порт %s, сеть %s, split %s, клиент %s%s\n' "${GATE_PREFIX}$i" "${G_AWG[i]}" "${G_MODE[i]}" \
+      "${G_LEVEL[i]}" "$([[ ${G_ENC[i]} == yes ]] && echo '+шифр.заголовков')" \
       "${G_PORT[i]}" "${G_NET[i]}" "${G_SPLIT[i]}" "${G_CLIENT[i]}" "${G_CEP[i]:+ (${G_CEP[i]})}" >&2
   done
   echo >&2
