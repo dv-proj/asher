@@ -1,0 +1,38 @@
+name: check
+
+# Проверки скриптов. Для защиты main в настройках ветки должны быть обязательными проверки
+# "double-awg" и "do-first" (см. CLAUDE.md, раздел «Проверки»).
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  double-awg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Синтаксис
+        run: bash -n double-awg/deploy-doubleawg.sh
+      - name: shellcheck
+        run: shellcheck -S error double-awg/deploy-doubleawg.sh double-awg/tests/run.sh
+      - name: Тесты (gen_obf, генерация, серверные скрипты на заглушках)
+        run: bash double-awg/tests/run.sh
+
+  do-first:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Синтаксис
+        run: bash -n do-first/do-first.sh
+      - name: shellcheck
+        run: shellcheck -S error do-first/do-first.sh
+      - name: --list и --dry-run
+        run: |
+          bash do-first/do-first.sh --list
+          bash do-first/do-first.sh --dry-run --yes
