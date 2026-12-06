@@ -17,6 +17,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Версия скрипта поднята (PR из double-awg, скрипт изменён)
+        if: github.event_name == 'pull_request' && github.head_ref == 'double-awg'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if git diff --quiet "origin/$BASE...HEAD" -- double-awg/deploy-doubleawg.sh; then
+            echo "deploy-doubleawg.sh не менялся — версия может остаться прежней"; exit 0
+          fi
+          ver=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' double-awg/deploy-doubleawg.sh)
+          if [ -z "$ver" ]; then echo "::error::не удалось прочитать SCRIPT_VERSION (ожидается вид X.Y)"; exit 1; fi
+          if git rev-parse -q --verify "refs/tags/double-awg-v$ver" >/dev/null; then
+            echo "::error::скрипт изменён, но SCRIPT_VERSION=$ver уже есть тегом double-awg-v$ver — поднимите версию"; exit 1
+          fi
+          echo "версия $ver новая, после слияния будет создан тег double-awg-v$ver"
       - name: Синтаксис
         run: bash -n double-awg/deploy-doubleawg.sh
       - name: shellcheck
