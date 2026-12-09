@@ -32,7 +32,7 @@ has()  { [[ $2 == *"$1"* ]]; }   # has подстрока строка
 check "SCRIPT_VERSION определена (номер тега, N-коммитов-gхэш или dev)" bash -c '[[ $1 =~ ^(dev|[0-9]+(\.[0-9]+)?(-[0-9]+-g[0-9a-f]+)?)$ ]]' _ "$SCRIPT_VERSION"
 check "bash -n deploy-doubleawg.sh" bash -n "$SCRIPT"
 for f in src_lib src_entry_hooks src_exit_hooks src_gate_add src_gate_del src_obf_regen \
-         src_client_add src_client_del src_channel_del; do
+         src_client_add src_client_del src_client_qr src_channel_del; do
   "$f" > "$TMP/$f.sh" 2>/dev/null
   check "$f выдает непустой скрипт" test -s "$TMP/$f.sh"
   check "bash -n для $f" bash -n "$TMP/$f.sh"

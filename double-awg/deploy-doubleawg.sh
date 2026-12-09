@@ -21,7 +21,7 @@
 #   * Если для загрузки модуля нужна перезагрузка VPS, скрипт перезагрузит узел (с подтверждением).
 #
 # На серверах рядом с конфигами (/etc/amnezia/amneziawg) остаются скрипты управления:
-#   VPS1: dawg-gate-add.sh, dawg-gate-del.sh, dawg-obf-regen.sh, dawg-client-add.sh, dawg-client-del.sh, dawg-channel-del.sh
+#   VPS1: dawg-gate-add.sh, dawg-gate-del.sh, dawg-obf-regen.sh, dawg-client-add.sh, dawg-client-del.sh, dawg-client-qr.sh, dawg-channel-del.sh
 #   VPS2: dawg-exit.sh, dawg-channel-del.sh [<outway>]; состояние интерфейсов — outway.d/<имя>.env
 #
 # Машина запуска: Linux/WSL, bash 4.4+, ssh (доступ к VPS по ключу), wireguard-tools (wg), tar.
@@ -1394,6 +1394,35 @@ fi
 CADD
 }
 
+src_client_qr() {
+  cat <<'CQR'
+#!/bin/bash
+# DoubleAWG: напечатать QR-код конфига клиента псевдографикой (VPS1).
+#   dawg-client-qr.sh <интерфейс> <имя клиента>   |   dawg-client-qr.sh --list [<интерфейс>]
+# Берется /etc/amnezia/amneziawg/clients/<интерфейс>/<имя>.conf. Нужен qrencode (при отсутствии ставится через apt).
+set -Eeuo pipefail
+. "${DAWG_DIR:-/etc/amnezia/amneziawg}/dawg-lib.sh"
+need_root; need_role entry
+if [ "${1-}" = --list ]; then
+  for g in ${2:-$(gates_all)}; do
+    for f in "$D/clients/$g"/*.conf; do [ -f "$f" ] && echo "$g $(basename "$f" .conf)"; done
+  done
+  exit 0
+fi
+if [ $# -lt 2 ]; then sed -n '2,4p' "$0"; echo "Входные интерфейсы: $(gates_all | tr '\n' ' ')"; exit 1; fi
+G=$1; CN=$2
+[[ $G =~ ^[A-Za-z0-9_.-]+$ && $CN =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || die "некорректное имя интерфейса или клиента"
+F="$D/clients/$G/$CN.conf"
+[ -f "$F" ] || die "нет конфига $F (клиенты: $D/dawg-client-qr.sh --list)"
+if ! command -v qrencode >/dev/null 2>&1; then
+  log "Установка qrencode"
+  DEBIAN_FRONTEND=noninteractive apt-get -y -q install qrencode >/dev/null || die "не удалось установить qrencode"
+fi
+qrencode -t ansiutf8 -m 2 < "$F" || die "конфиг слишком велик для одного QR-кода — передайте файл $F"
+log "QR-код клиента $CN ($G); сканируйте приложением AmneziaWG"
+CQR
+}
+
 src_client_del() {
   cat <<'CDEL'
 #!/bin/bash
@@ -1827,6 +1856,7 @@ write_local_files() {
   src_obf_regen   > "$de/dawg-obf-regen.sh"
   src_client_add  > "$de/dawg-client-add.sh"
   src_client_del  > "$de/dawg-client-del.sh"
+  src_client_qr   > "$de/dawg-client-qr.sh"
   src_channel_del > "$de/dawg-channel-del.sh"
   find "$de" "$dx" -type f -exec chmod 600 {} +
   chmod 700 "$de"/*.sh "$dx"/*.sh "$dx/outway.d"
@@ -1872,7 +1902,7 @@ X
     printf 'IFACES=%q\nRUNID=%q\nGATE_CONFS=%q\n' "$ifs" "$RUNID" "${confs# }"
     emit_head; emit_cleanup; emit_install
     local f
-    for f in dawg-lib.sh dawg-entry.sh dawg-gate-add.sh dawg-gate-del.sh dawg-obf-regen.sh dawg-client-add.sh dawg-client-del.sh dawg-channel-del.sh; do
+    for f in dawg-lib.sh dawg-entry.sh dawg-gate-add.sh dawg-gate-del.sh dawg-obf-regen.sh dawg-client-add.sh dawg-client-del.sh dawg-client-qr.sh dawg-channel-del.sh; do
       emit_file "$AWG_DIR/$f" 700 "$OUT/servers/entry/$f"
     done
     emit_file "$AWG_DIR/dawg.env"        600 "$OUT/servers/entry/dawg.env"
@@ -2049,6 +2079,7 @@ write_result() {
     echo "VPS1  dawg-client-add.sh <интерфейс> <имя>     — добавить клиента (конфиг в clients/<интерфейс>/<имя>.conf)"
     echo "      (для режима connect: --endpoint host:port — где слушает клиент)"
     echo "VPS1  dawg-client-del.sh <интерфейс> <имя>     — удалить клиента"
+    echo "VPS1  dawg-client-qr.sh <интерфейс> <имя>      — напечатать QR-код клиента (--list — список клиентов)"
     echo "VPS1  dawg-entry.sh split-up|split-down|split-status <интерфейс>, split-update"
     echo "VPS1  dawg-channel-del.sh [--purge]            — удалить Канал, все входные интерфейсы, таймер"
     echo "VPS2  dawg-channel-del.sh [<outway>] [--purge] — удалить один outway-интерфейс (без имени — все); пакеты — только когда не осталось ни одного"

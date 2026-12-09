@@ -138,6 +138,7 @@ sudo $D/dawg-obf-regen.sh gate2 --level 3 --enc yes   # change obfuscation (give
 # clients
 sudo $D/dawg-client-add.sh gate1 phone                # listen: prints the config and a QR code (if qrencode is installed)
 sudo $D/dawg-client-add.sh gate2 router --endpoint home.example.net:51820   # connect
+sudo $D/dawg-client-qr.sh gate1 phone                 # print the client QR code again (--list shows clients)
 sudo $D/dawg-client-del.sh gate1 phone
 
 # split routing
