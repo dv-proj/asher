@@ -1,7 +1,9 @@
 name: check
 
-# Проверки скриптов. Для защиты main в настройках ветки должны быть обязательными проверки
-# "double-awg" и "do-first" (см. CLAUDE.md, раздел «Проверки»).
+# Проверки скриптов. Каждый скрипт проверяется, только если изменились его файлы
+# (или сам workflow). Для защиты main в настройках ветки обязательной делается
+# одна проверка "required" (см. CLAUDE.md, раздел «Проверки»): она успешна, если
+# нужные job'ы прошли или были пропущены за ненадобностью.
 on:
   pull_request:
     branches: [main]
@@ -13,7 +15,45 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      double-awg: ${{ steps.diff.outputs.double-awg }}
+      do-first: ${{ steps.diff.outputs.do-first }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Что изменилось
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          [[ $EVENT == pull_request ]] && base=$PR_BASE
+          [[ $EVENT == push ]] && base=$PUSH_BEFORE
+          # неизвестная база (ручной запуск, новая ветка) — проверяем всё
+          if [[ -z $base || $base =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            files='.github/workflows/check.yml'
+          else
+            files=$(git diff --name-only "$base" HEAD)
+          fi
+          echo "$files"
+          all=false
+          grep -qx '.github/workflows/check.yml' <<<"$files" && all=true
+          for p in double-awg do-first; do
+            if $all || grep -q "^$p/" <<<"$files"; then
+              echo "$p=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$p=false" >> "$GITHUB_OUTPUT"
+            fi
+          done
+
   double-awg:
+    needs: changes
+    if: needs.changes.outputs.double-awg == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +65,8 @@ jobs:
         run: bash double-awg/tests/run.sh
 
   do-first:
+    needs: changes
+    if: needs.changes.outputs.do-first == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,3 +78,16 @@ jobs:
         run: |
           bash do-first/do-first.sh --list
           bash do-first/do-first.sh --dry-run --yes
+
+  # Единственная обязательная проверка: пропущенные job'ы не считаются ошибкой.
+  required:
+    if: always()
+    needs: [changes, double-awg, do-first]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Итог
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [[ $RESULTS != *failure* && $RESULTS != *cancelled* ]]
