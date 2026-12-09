@@ -5,7 +5,7 @@
 #   Клиенты ──IPv4──▶ [VPS1: gate1..gateN │ inway] ══IPv6══▶ [VPS2: outway] ──IPv4/NAT──▶ Интернет
 #
 #   * Канал: inway (VPS1) <-> outway (VPS2). Адреса внутри Канала — IPv6 ULA, транспорт между VPS —
-#     IPv6 (если IPv6 нет, скрипт предложит IPv4). Выход в интернет с VPS2 — IPv4 через NAT.
+#     IPv6 (скрипт показывает, что доступно, и спрашивает). Выход в интернет с VPS2 — IPv4 через NAT.
 #   * Входные интерфейсы клиентов на VPS1: <префикс>1, <префикс>2, ... Каждый со своей версией AWG,
 #     портом, подсетью (любой, /8../30, подсети не обязаны быть смежными) и режимом: listen — клиенты
 #     подключаются к серверу, connect — сервер сам подключается к клиенту (у клиента ListenPort).
@@ -28,6 +28,7 @@
 # VPS: Ubuntu 24.04, KVM/выделенный сервер (не OpenVZ/LXC), root или sudo.
 # Необязательные переменные окружения: ENTRY_SSH, EXIT_SSH, ENTRY_SSH_PORT, EXIT_SSH_PORT, OUT_DIR,
 #   EXIT_ACTION (replace|add — действие, если на VPS2 уже есть outway), EXIT_OUTWAY (имя заменяемого/нового outway)
+#   CHANNEL_TRANSPORT (4|6|auto — протокол транспорта между VPS; auto — IPv6, если доступен)
 #   CHANNEL_PMTU (число — MTU пути VPS1→VPS2 вручную; no — не измерять)
 #
 set -Eeuo pipefail
@@ -2111,23 +2112,37 @@ main() {
   [[ ${N_PUB4[entry]} != "${N_PUB4[exit]}" ]] || die "У входа и выхода одинаковый публичный IPv4"
 
   # ── 3. Транспорт между VPS ──
-  TRANSPORT=6
-  if [[ -z ${N_IP6[exit]} || -z ${N_IF6[entry]} ]]; then
-    warn "IPv6 недоступен (у VPS2 нет публичного IPv6 или у VPS1 нет маршрута IPv6 по умолчанию)."
-    if confirm "Использовать IPv4 для транспорта между VPS (адреса внутри Канала останутся IPv6)?" Y; then
-      TRANSPORT=4
-    else
-      die "Настройте IPv6 на VPS и запустите скрипт снова"
-    fi
+  # Адреса внутри Канала всегда IPv6 ULA; выбирается только протокол внешних пакетов между VPS.
+  # IPv4-транспорт легче на 20 байт заголовка (MTU Канала больше), IPv6 нужен, когда IPv4 между VPS блокируют.
+  local v6_ok=0 v6_why=""
+  if [[ -z ${N_IP6[exit]} ]]; then v6_why="у VPS2 нет публичного IPv6"
+  elif [[ -z ${N_IF6[entry]} ]]; then v6_why="у VPS1 нет маршрута IPv6 по умолчанию"
   else
     info "Проверка IPv6-связности VPS1 -> VPS2 (${N_IP6[exit]})..."
-    if ssh_cmd entry "ping -6 -c 2 -W 3 '${N_IP6[exit]}' >/dev/null 2>&1"; then
-      ok "IPv6 между узлами работает"
-    else
-      warn "ping6 до ${N_IP6[exit]} с VPS1 не прошел (ICMP может быть закрыт)."
-      if confirm "Переключить транспорт между VPS на IPv4?" N; then TRANSPORT=4; fi
+    v6_ok=1
+    if ssh_cmd entry "ping -6 -c 2 -W 3 '${N_IP6[exit]}' >/dev/null 2>&1"; then v6_why="ping6 проходит"
+    else v6_why="адреса есть, но ping6 не прошел (ICMP может быть закрыт)"; fi
+  fi
+  info "Транспорт между VPS:"
+  printf '  IPv4: доступен (%s -> %s), заголовок 20 байт\n' "${N_PUB4[entry]}" "${N_PUB4[exit]}" >&2
+  if (( v6_ok )); then printf '  IPv6: доступен (%s), заголовок 40 байт; %s\n' "${N_IP6[exit]}" "$v6_why" >&2
+  else printf '  IPv6: недоступен — %s\n' "$v6_why" >&2; fi
+  local want=${CHANNEL_TRANSPORT-auto} def=4
+  (( v6_ok )) && def=6
+  [[ $want == 4 || $want == 6 || $want == auto ]] || die "CHANNEL_TRANSPORT: ожидается 4, 6 или auto"
+  if [[ $want == auto ]]; then
+    want=$def
+    if [[ -z ${CHANNEL_TRANSPORT-} ]]; then
+      while :; do
+        ask want "Протокол транспорта между VPS (4/6)" "$def"
+        [[ $want == 4 || $want == 6 ]] && break
+        warn "Введите 4 или 6"
+      done
     fi
   fi
+  if [[ $want == 6 ]] && ! (( v6_ok )); then die "IPv6-транспорт недоступен: $v6_why"; fi
+  TRANSPORT=$want
+  ok "Транспорт между VPS: IPv$TRANSPORT"
 
   PMTU_ENV=${CHANNEL_PMTU-}
   measure_pmtu
