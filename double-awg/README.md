@@ -138,6 +138,7 @@ sudo $D/dawg-obf-regen.sh gate2 --level 3 --enc yes   # сменить обфу�
 # клиенты
 sudo $D/dawg-client-add.sh gate1 phone                # listen: выводит конфиг и QR (если есть qrencode)
 sudo $D/dawg-client-add.sh gate2 router --endpoint home.example.net:51820   # connect
+sudo $D/dawg-client-qr.sh gate1 phone                 # снова напечатать QR-код клиента (--list — список клиентов)
 sudo $D/dawg-client-del.sh gate1 phone
 
 # split
