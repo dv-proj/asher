@@ -10,7 +10,7 @@ Clients ──IPv4──▶ VPS1 [gate1 … gateN │ inway] ══IPv6══▶
                         └── split: Russian IPs go out directly from VPS1
 ```
 
-- **Channel**: the tunnel between `inway` (VPS1) and `outway` (VPS2). Addresses inside the Channel are IPv6 ULA, and the transport between the servers is IPv6. If IPv6 is unavailable, the script offers IPv4 instead. VPS2 reaches the internet over IPv4 with NAT.
+- **Channel**: the tunnel between `inway` (VPS1) and `outway` (VPS2). Addresses inside the Channel are IPv6 ULA, and the transport between the servers is IPv6 or IPv4, your choice. The script shows what is available and asks which to use (IPv6 by default when available). With IPv4 transport the in-Channel addresses stay IPv6 ULA: they are only tunnel endpoint addresses and add no overhead (IPv4 transport even has a 20-byte smaller outer header). To skip the question set `CHANNEL_TRANSPORT=4|6|auto`. VPS2 reaches the internet over IPv4 with NAT.
 - **Entry interfaces** (`gate1`, `gate2`, …): where clients connect on VPS1. Each one has its own AmneziaWG version, port, subnet, MTU, connection mode and split setting.
 - **Kill switch**: client traffic can only leave through the Channel. If the Channel is down, the traffic is blocked instead of going out from the entry server's IP.
 - **Split routing** (set per entry interface): traffic to Russian IPv4 networks leaves directly from VPS1, and everything else goes through the Channel.
@@ -35,7 +35,7 @@ Clients ──IPv4──▶ VPS1 [gate1 … gateN │ inway] ══IPv6══▶
 **VPSes**:
 - Ubuntu 24.04 on KVM or bare metal. OpenVZ and LXC can't load kernel modules.
 - `root`, or a user with `sudo`. If sudo needs a password, the script asks for it during installation.
-- For IPv6 transport, VPS2 needs a public IPv6 address and VPS1 needs a default IPv6 route.
+- For IPv6 transport (optional), VPS2 needs a public IPv6 address and VPS1 needs a default IPv6 route.
 - A stock Ubuntu kernel. If there are no `linux-headers` for the running kernel, the script installs the current kernel and offers to reboot.
 - Secure Boot must be off. Otherwise the kernel refuses to load the unsigned DKMS module.
 
