@@ -25,8 +25,9 @@
 #   VPS2: dawg-exit.sh, dawg-channel-del.sh [<outway>]; состояние интерфейсов — outway.d/<имя>.env
 #
 # Машина запуска: Linux/WSL, bash 4.4+, ssh (доступ к VPS по ключу), wireguard-tools (wg), tar.
+#   Скрипт можно запустить и на одном из двух VPS: вместо user@host укажите local (команды выполняются на этой машине).
 # VPS: Ubuntu 24.04, KVM/выделенный сервер (не OpenVZ/LXC), root или sudo.
-# Необязательные переменные окружения: ENTRY_SSH, EXIT_SSH, ENTRY_SSH_PORT, EXIT_SSH_PORT, OUT_DIR,
+# Необязательные переменные окружения: ENTRY_SSH, EXIT_SSH (user@host или local), ENTRY_SSH_PORT, EXIT_SSH_PORT, OUT_DIR,
 #   EXIT_ACTION (replace|add — действие, если на VPS2 уже есть outway), EXIT_OUTWAY (имя заменяемого/нового outway)
 #   CHANNEL_TRANSPORT (4|6|auto — протокол транспорта между VPS; auto — IPv6, если доступен)
 #   CHANNEL_PMTU (число — MTU пути VPS1→VPS2 вручную; no — не измерять)
@@ -217,13 +218,15 @@ pubkey() { printf '%s' "$1" | wg pubkey; }
 
 WORK=""
 declare -A TARGET=() PORT=() INFO=() SUDO_MODE=()
+is_local() { [[ ${TARGET[$1]-} == local ]]; }  # узел это машина, на которой запущен скрипт (без ssh)
+node_desc() { if is_local "$1"; then printf 'локальный (машина запуска)'; else printf 'ssh %s (порт %s)' "${TARGET[$1]}" "${PORT[$1]}"; fi; }
 declare -A N_IF4=() N_PUB4=() N_IF6=() N_IP6=() N_MTU4=() N_MTU6=()
 
 cleanup() {
   local n
   if [[ -n $WORK && -d $WORK ]]; then
     for n in entry exit; do
-      [[ -n ${TARGET[$n]-} ]] && ssh -O exit -o ControlPath="$WORK/cm-$n" "${TARGET[$n]}" >/dev/null 2>&1 || true
+      [[ -n ${TARGET[$n]-} ]] && ! is_local "$n" && ssh -O exit -o ControlPath="$WORK/cm-$n" "${TARGET[$n]}" >/dev/null 2>&1 || true
     done
     rm -rf "$WORK"
   fi
@@ -233,6 +236,7 @@ ssh_cmd() {  # ssh_cmd NODE [-t] команда...
   local n=$1; shift
   local t=()
   if [[ ${1-} == -t ]]; then t=(-t); shift; fi
+  if is_local "$n"; then bash -c "$*"; return; fi  # ssh склеивает аргументы так же
   ssh -p "${PORT[$n]}" \
       -o ControlMaster=auto -o ControlPath="$WORK/cm-$n" -o ControlPersist=20m \
       -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=20 -o ConnectTimeout=15 \
@@ -265,6 +269,7 @@ nfo() { printf '%s' "${INFO[$1.$2]-}"; }
 
 reboot_node() {  # перезагрузить VPS и дождаться ssh
   local n=$1 old new i
+  is_local "$n" && die "Перезагрузите этот VPS вручную и запустите скрипт заново (будут сгенерированы новые ключи)"
   old=$(ssh_cmd "$n" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)
   info "Перезагрузка ${TARGET[$n]}..."
   root_cmd "$n" "systemctl reboot" >/dev/null 2>&1 || true
@@ -293,6 +298,7 @@ deploy_node() {  # deploy_node NODE BUNDLE МЕТКА — код 10 от узл�
     (( reboots == 0 )) || die "$label: модуль не загрузился и после перезагрузки"
     reboots=1
     warn "$label: для загрузки модуля AmneziaWG нужна перезагрузка VPS"
+    is_local "$n" && die "$label: это машина запуска, перезагрузите её вручную и запустите скрипт заново (будут сгенерированы новые ключи)"
     confirm "Перезагрузить ${TARGET[$n]} сейчас и продолжить установку?" Y \
       || die "Перезагрузите VPS вручную и запустите скрипт заново (будут сгенерированы новые ключи)"
     reboot_node "$n"
@@ -303,7 +309,7 @@ deploy_node() {  # deploy_node NODE BUNDLE МЕТКА — код 10 от узл�
 check_local() {
   local c
   (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) || die "Нужен bash 4.4 или новее"
-  for c in ssh wg od awk tr mktemp tar; do
+  for c in wg od awk tr mktemp tar; do
     command -v "$c" >/dev/null 2>&1 || die "Не найдена команда '$c' на машине запуска${c/wg/ (установите wireguard-tools)}"
   done
 }
@@ -385,7 +391,8 @@ PROBE
 
 probe_node() {
   local n=$1 out k v
-  info "Подключение к ${TARGET[$n]} (порт ${PORT[$n]})..."
+  if is_local "$n"; then info "Опрос этого VPS (local)..."
+  else info "Подключение к ${TARGET[$n]} (порт ${PORT[$n]})..."; fi
   ssh_cmd "$n" true || die "Не удалось подключиться по ssh к ${TARGET[$n]}"
   out=$(ssh_cmd "$n" 'bash -s' < "$WORK/probe.sh") || die "Не удалось опросить ${TARGET[$n]}"
   while IFS='=' read -r k v; do
@@ -2022,9 +2029,9 @@ write_result() {
     echo "Клиенты --IPv4--> VPS1 [${GATE_PREFIX}1..${GATE_PREFIX}$NG | $INWAY_IF] --$tr--> VPS2 [$OUTWAY_IF] --IPv4/NAT--> Интернет"
     echo
     echo "=== УЗЛЫ ==="
-    echo "[VPS1 вход]  ssh ${TARGET[entry]} (порт ${PORT[entry]}); $(nfo entry OS_NAME), ядро $(nfo entry KERNEL)"
+    echo "[VPS1 вход]  $(node_desc entry); $(nfo entry OS_NAME), ядро $(nfo entry KERNEL)"
     echo "[VPS1 вход]  WAN ${N_IF4[entry]} ${N_PUB4[entry]}; IPv6 ${N_IF6[entry]:-—} ${N_IP6[entry]:-—}"
-    echo "[VPS2 выход] ssh ${TARGET[exit]} (порт ${PORT[exit]}); $(nfo exit OS_NAME), ядро $(nfo exit KERNEL)"
+    echo "[VPS2 выход] $(node_desc exit); $(nfo exit OS_NAME), ядро $(nfo exit KERNEL)"
     echo "[VPS2 выход] WAN ${N_IF4[exit]} ${N_PUB4[exit]}; IPv6 ${N_IF6[exit]:-—} ${N_IP6[exit]:-—}"
     case $EXIT_ACTION in
       new)     echo "[VPS2 выход] outway-интерфейс: $OUTWAY_IF (номер $OUTWAY_NUM, UDP-порт $OUTWAY_PORT) — новая установка" ;;
@@ -2119,17 +2126,25 @@ main() {
   umask 077
 
   # ── 1. Доступ по ssh ──
-  local e x ep xp
-  ask e  "SSH входного VPS1 (user@host)"  "${ENTRY_SSH-}"
-  ask ep "  SSH-порт"                      "${ENTRY_SSH_PORT:-22}"
-  ask x  "SSH выходного VPS2 (user@host)" "${EXIT_SSH-}"
-  ask xp "  SSH-порт"                      "${EXIT_SSH_PORT:-22}"
-  [[ $e =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || die "Ожидается формат user@host: '$e'"
-  [[ $x =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || die "Ожидается формат user@host: '$x'"
+  # Вместо user@host можно указать local: узел это машина запуска (скрипт запущен на одном из двух VPS).
+  local e x ep=22 xp=22
+  ask e  "SSH входного VPS1 (user@host или local)"  "${ENTRY_SSH-}"
+  [[ $e == local ]] || ask ep "  SSH-порт" "${ENTRY_SSH_PORT:-22}"
+  ask x  "SSH выходного VPS2 (user@host или local)" "${EXIT_SSH-}"
+  [[ $x == local ]] || ask xp "  SSH-порт" "${EXIT_SSH_PORT:-22}"
+  [[ $e == local || $e =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || die "Ожидается формат user@host или local: '$e'"
+  [[ $x == local || $x =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || die "Ожидается формат user@host или local: '$x'"
+  [[ $e != local || $x != local ]] || die "local можно указать только для одного из двух VPS"
   { is_port "$ep" && is_port "$xp"; } || die "Некорректный SSH-порт"
-  [[ "${e#*@}:$ep" != "${x#*@}:$xp" ]] || die "Вход и выход должны быть разными серверами"
+  [[ $e == local || $x == local || "${e#*@}:$ep" != "${x#*@}:$xp" ]] || die "Вход и выход должны быть разными серверами"
   TARGET[entry]=$e; PORT[entry]=$ep
   TARGET[exit]=$x;  PORT[exit]=$xp
+  if [[ $e != local || $x != local ]]; then
+    command -v ssh >/dev/null 2>&1 || die "Не найдена команда 'ssh' на машине запуска"
+  fi
+  if is_local entry || is_local exit; then
+    warn "Узел local: установка пойдет на эту машину ($(id -un)@$(hostname)), нужны root или sudo. Перезагрузку при необходимости придется сделать вручную."
+  fi
 
   # ── 2. Опрос узлов ──
   write_probe

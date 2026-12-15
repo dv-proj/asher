@@ -2,7 +2,7 @@
 
 [RUS](README.md) [ENG](README-EN.md)
 
-`deploy-doubleawg.sh` sets up a cascaded VPN (DoubleAWG) across two Ubuntu 24.04 VPSes using [AmneziaWG](https://docs.amnezia.org/documentation/amnezia-wg/) as a kernel module. You run the script on your own machine (Linux or WSL), and it configures both servers over SSH.
+`deploy-doubleawg.sh` sets up a cascaded VPN (DoubleAWG) across two Ubuntu 24.04 VPSes using [AmneziaWG](https://docs.amnezia.org/documentation/amnezia-wg/) as a kernel module. You run the script on your own machine (Linux or WSL), and it configures both servers over SSH; you can also run it on one of the two VPSes.
 
 ```
 Clients ──IPv4──▶ VPS1 [gate1 … gateN │ inway] ══IPv6══▶ VPS2 [outway] ──IPv4/NAT──▶ Internet
@@ -30,7 +30,7 @@ Clients ──IPv4──▶ VPS1 [gate1 … gateN │ inway] ══IPv6══▶
 
 ## Requirements
 
-**Your machine**: Linux or WSL, bash 4.4+, `ssh` with key-based access to both VPSes, `wireguard-tools` (the `wg` command), `tar`.
+**Your machine**: Linux or WSL, bash 4.4+, `ssh` with key-based access to both VPSes, `wireguard-tools` (the `wg` command), `tar`. To run on one of the VPSes, enter `local` instead of `user@host` (commands run on this machine, no ssh to it needed; the other VPS is reached over SSH as usual). If the module needs a reboot, reboot the local VPS yourself and rerun the script.
 
 **VPSes**:
 - Ubuntu 24.04 on KVM or bare metal. OpenVZ and LXC can't load kernel modules.
@@ -63,7 +63,7 @@ ENTRY_SSH=root@203.0.113.10 EXIT_SSH=root@198.51.100.20 \
 
 | Step | Question | Default |
 |---|---|---|
-| SSH | `user@host` and port for VPS1 (entry) and VPS2 (exit) | — / `22` |
+| SSH | `user@host` (or `local` for the machine running the script) and port for VPS1 (entry) and VPS2 (exit) | — / `22` |
 | Nodes | confirm the detected interfaces and public IPv4/IPv6 addresses | auto-detected |
 | Names | Channel exit (VPS2), Channel entry (VPS1), prefix for entry interfaces | `outway`, `inway`, `gate` |
 | Channel | AmneziaWG version, `outway` UDP port, client DNS, I1 (QUIC mimicry), obfuscation level, header encryption (for 3/3.1) | `2`, random, `1.1.1.1, 1.0.0.1`, yes, `2`, no |
